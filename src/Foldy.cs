@@ -192,6 +192,7 @@ namespace Foldy
         {
             try { File.Delete(DesktopLnk(name)); } catch { }
             DeleteIcons(name, null);
+            try { File.Delete(SignatureFile(name)); } catch { }
             Shell.NotifyDeleted(DesktopLnk(name));
         }
 
@@ -210,7 +211,11 @@ namespace Foldy
         // O .ico ganha um nome novo a cada mudança pra driblar o cache de ícones do Explorer.
         public static void UpdateDesktop(string name)
         {
+            lock (desktopLock) // a tela e o trabalho em segundo plano podem pedir ao mesmo tempo
+            {
+            if (!Directory.Exists(FolderPath(name))) return; // renomeada ou apagada nesse meio tempo
             Directory.CreateDirectory(IconsDir);
+            string signature = Signature(name);
             FolderStyle style = FolderStyle.Load(name);
             List<BitmapSource> icons = Items(name).Take(style.Preview * style.Preview).Select(p => IconUtil.Get(p)).Where(b => b != null).ToList();
             string ico = Path.Combine(IconsDir, name + "_" + DateTime.UtcNow.Ticks + ".ico");
@@ -219,6 +224,31 @@ namespace Foldy
             Shell.CreateLnk(lnk, Exe, "--abrir \"" + name + "\"", ico + ",0", Root, "Pasta de apps");
             Shell.Notify(lnk);
             DeleteIcons(name, ico, TimeSpan.FromSeconds(30)); // o Explorer pode ainda estar lendo o anterior
+            File.WriteAllText(SignatureFile(name), signature);
+            }
+        }
+
+        static readonly object desktopLock = new object();
+
+        static string SignatureFile(string name) { return Path.Combine(IconsDir, name + ".sig"); }
+
+        // Tudo que muda a aparência do ícone: versão do programa, apps da miniatura e estilo.
+        static string Signature(string name)
+        {
+            var sb = new StringBuilder(Assembly.GetExecutingAssembly().GetName().Version.ToString());
+            foreach (string p in Items(name).Take(9))
+                sb.Append('|').Append(p).Append('*').Append(File.GetLastWriteTimeUtc(p).Ticks);
+            string style = Path.Combine(FolderPath(name), ".estilo");
+            if (File.Exists(style)) sb.Append('|').Append(File.ReadAllText(style));
+            return sb.ToString();
+        }
+
+        public static bool IconUpToDate(string name)
+        {
+            string saved = SignatureFile(name);
+            return File.Exists(saved) && File.Exists(DesktopLnk(name))
+                && Directory.GetFiles(IconsDir, name + "_*.ico").Length > 0
+                && File.ReadAllText(saved) == Signature(name);
         }
 
         // Se o usuário renomeou o ícone da pasta direto na área de trabalho (F2), a pasta passa a
@@ -426,7 +456,7 @@ namespace Foldy
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr SHGetFileInfo(string path, uint attr, ref SHFILEINFO info, uint size, uint flags);
         [DllImport("shell32.dll", EntryPoint = "#727")]
-        static extern int SHGetImageList(int list, ref Guid riid, out IImageList ppv);
+        static extern int SHGetImageList(int list, ref Guid riid, out IntPtr ppv);
         [DllImport("user32.dll")]
         static extern bool DestroyIcon(IntPtr h);
 
@@ -441,10 +471,13 @@ namespace Foldy
             DateTime stamp;
             try { stamp = File.GetLastWriteTimeUtc(path); } catch { stamp = DateTime.MinValue; }
             KeyValuePair<DateTime, BitmapSource> hit;
-            if (cache.TryGetValue(path, out hit) && hit.Key == stamp) return hit.Value;
-            BitmapSource b = Extract(path);
-            if (cache.Count > 500) cache.Clear();
-            cache[path] = new KeyValuePair<DateTime, BitmapSource>(stamp, b);
+            lock (cache) if (cache.TryGetValue(path, out hit) && hit.Key == stamp) return hit.Value;
+            BitmapSource b = Extract(path); // fora do lock: é a parte demorada
+            lock (cache)
+            {
+                if (cache.Count > 500) cache.Clear();
+                cache[path] = new KeyValuePair<DateTime, BitmapSource>(stamp, b);
+            }
             return b;
         }
 
@@ -461,7 +494,11 @@ namespace Foldy
         {
             IImageList il;
             Guid iid = typeof(IImageList).GUID;
-            if (SHGetImageList(list, ref iid, out il) != 0 || il == null) return null;
+            IntPtr raw;
+            if (SHGetImageList(list, ref iid, out raw) != 0 || raw == IntPtr.Zero) return null;
+            // Um objeto só pra esta linha de execução: o compartilhado não passa de uma pra outra.
+            il = (IImageList)Marshal.GetUniqueObjectForIUnknown(raw);
+            Marshal.Release(raw);
             IntPtr h = IntPtr.Zero;
             il.GetIcon(index, 1 /* ILD_TRANSPARENT */, ref h);
             if (h == IntPtr.Zero) return null;
@@ -471,7 +508,7 @@ namespace Foldy
                 b.Freeze();
                 return b;
             }
-            finally { DestroyIcon(h); }
+            finally { DestroyIcon(h); Marshal.ReleaseComObject(il); }
         }
 
         // Apps sem ícone grande vêm como um ícone 48px no canto de um quadro 256px.
@@ -1191,10 +1228,10 @@ namespace Foldy
                 CloseAnimated();
             };
             SizeChanged += delegate { Reposition(); };
+            ContentRendered += delegate { Unfold(); }; // só anima com a janela já desenhada
             Loaded += delegate
             {
                 Reposition();
-                Animate(1, 1, 170, null);
                 Native.ForceForeground(new WindowInteropHelper(this).Handle);
                 Activate();
             };
@@ -1518,11 +1555,48 @@ namespace Foldy
             zoom.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(scale, dur) { EasingFunction = ease });
         }
 
+        double iconScale = 0.2; // tamanho do cartão quando ele está "dentro" do ícone
+
+        void Unfold()
+        {
+            var src = PresentationSource.FromVisual(this);
+            if (src != null && card.ActualWidth > 0 && card.ActualHeight > 0)
+            {
+                // O ponto fixo do zoom é o lugar do clique, então o cartão sai de dentro do ícone.
+                Point a = src.CompositionTarget.TransformFromDevice.Transform(new Point(anchor.X, anchor.Y));
+                double x = (a.X - Left - card.Margin.Left) / card.ActualWidth;
+                double y = (a.Y - Top - card.Margin.Top) / card.ActualHeight;
+                card.RenderTransformOrigin = new Point(Math.Max(0, Math.Min(1, x)), Math.Max(0, Math.Min(1, y)));
+                iconScale = Math.Max(0.12, Math.Min(0.4, 64 / card.ActualWidth));
+            }
+            // Passa um tiquinho do tamanho final e volta, como mola.
+            Zoom(iconScale, 1, 1, 320, 140, new BackEase { Amplitude = 0.25, EasingMode = EasingMode.EaseOut }, null);
+        }
+
+        void Zoom(double? from, double to, double opacity, int ms, int fadeMs, IEasingFunction ease, EventHandler done)
+        {
+            // Durante o movimento o conteúdo vira uma imagem só: a animação fica bem mais lisa.
+            var content = (UIElement)card.Child;
+            var source = PresentationSource.FromVisual(this);
+            double dpi = source == null ? 1 : source.CompositionTarget.TransformToDevice.M11;
+            content.CacheMode = new BitmapCache(dpi);
+            var dur = new Duration(TimeSpan.FromMilliseconds(ms));
+            var x = new DoubleAnimation(to, dur) { EasingFunction = ease };
+            var y = new DoubleAnimation(to, dur) { EasingFunction = ease };
+            if (from != null) x.From = y.From = from;
+            x.Completed += delegate { content.CacheMode = null; };
+            if (done != null) x.Completed += done;
+            card.BeginAnimation(OpacityProperty, new DoubleAnimation(opacity, new Duration(TimeSpan.FromMilliseconds(fadeMs))));
+            zoom.BeginAnimation(ScaleTransform.ScaleXProperty, x);
+            zoom.BeginAnimation(ScaleTransform.ScaleYProperty, y);
+        }
+
         void CloseAnimated()
         {
             if (closing) return;
             closing = true;
-            Animate(0, 0.94, 110, delegate { Close(); });
+            // Volta pra dentro do ícone.
+            Zoom(null, iconScale, 0, 200, 200, new CubicEase { EasingMode = EasingMode.EaseIn }, delegate { Close(); });
         }
     }
 
@@ -1642,6 +1716,7 @@ namespace Foldy
         ClickWatcher clicks;
         FolderWindow popup;
         DateTime popupOpenedAt;
+        readonly AutoResetEvent syncWanted = new AutoResetEvent(false);
 
         public void Start()
         {
@@ -1651,7 +1726,7 @@ namespace Foldy
             mailbox = new HwndSource(new HwndSourceParameters(WindowTitle) { WindowStyle = 0, Width = 0, Height = 0 });
             mailbox.AddHook(MailboxProc);
 
-            debounce.Tick += delegate { debounce.Stop(); Sync(); };
+            debounce.Tick += delegate { debounce.Stop(); syncWanted.Set(); };
             watcher = new FileSystemWatcher(Store.FoldersDir)
             {
                 IncludeSubdirectories = true,
@@ -1680,7 +1755,33 @@ namespace Foldy
             updates.Tick += delegate { updates.Interval = TimeSpan.FromHours(6); CheckForUpdate(); };
             updates.Start();
 
-            Sync();
+            // Fazer ícones é demorado (principalmente logo depois de ligar o PC): vai pra outra
+            // linha de execução, pra os cliques nas pastas continuarem respondendo.
+            var worker = new Thread(() =>
+            {
+                while (true)
+                {
+                    syncWanted.WaitOne();
+                    Sync();
+                    Preload();
+                }
+            });
+            worker.IsBackground = true;
+            worker.Priority = ThreadPriority.BelowNormal;
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.Start();
+            syncWanted.Set();
+        }
+
+        // Deixa os ícones dos apps já carregados, pra pasta abrir na hora.
+        void Preload()
+        {
+            try
+            {
+                foreach (string n in Store.Names())
+                    foreach (string p in Store.Items(n)) IconUtil.Get(p);
+            }
+            catch (Exception ex) { Log.Write("Carregando ícones: " + ex.Message); }
         }
 
         void CheckForUpdate()
@@ -1737,7 +1838,7 @@ namespace Foldy
                         signatures.Remove(n);
                         continue;
                     }
-                    if (signatures.TryGetValue(n, out old) && old == sig && File.Exists(Store.DesktopLnk(n))) continue;
+                    if (Store.IconUpToDate(n)) { signatures[n] = sig; continue; }
                     var sw = Stopwatch.StartNew();
                     Store.UpdateDesktop(n);
                     signatures[n] = sig;
@@ -1800,7 +1901,7 @@ namespace Foldy
                         try { Store.Add(name, f); } catch (Exception ex) { Log.Write("Adicionando " + f + ": " + ex.Message); }
                     }
                     debounce.Stop();
-                    Sync(); // refaz o ícone já, sem esperar o aviso de mudança
+                    syncWanted.Set(); // refaz o ícone já, sem esperar o aviso de mudança
                 }));
                 handled = true;
                 return new IntPtr(1);
